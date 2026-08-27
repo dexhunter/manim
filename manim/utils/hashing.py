@@ -7,7 +7,7 @@ import hashlib
 import inspect
 import json
 import zlib
-from collections.abc import Callable, Hashable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from time import perf_counter
 from types import FunctionType, MappingProxyType, MethodType, ModuleType
 from typing import TYPE_CHECKING, Any, overload
@@ -33,6 +33,15 @@ KEYS_TO_FILTER_OUT = {
     "pixel_array",
     "pixel_array_to_cairo_context",
 }
+
+
+# Objects of these primitive types are never memoized: it makes no sense (and
+# it'd be slower) to track them.
+_UNMEMOIZED_TYPES = (int, float, str, complex)
+
+
+def _identity(obj: Any) -> Any:
+    return obj
 
 
 def _canonical_field_title(title: Any) -> Any:
@@ -105,7 +114,12 @@ class _Memoizer:
     THRESHOLD_WARNING = 170_000
 
     def __init__(self) -> None:
-        self._already_processed: set[tuple[str, int]] = set()
+        # hash() values and id() addresses are both raw ints that share no meaning,
+        # so they are tracked in separate sets: in a single untagged set, a hash()
+        # value that numerically equals a recorded id() address (or vice versa)
+        # would collapse a never-processed object to the placeholder.
+        self._processed_hashes: set[int] = set()
+        self._processed_ids: set[int] = set()
         # Keep tracked objects alive for this serialization operation. CPython can
         # otherwise reuse a transient object's address before encoding has completed;
         # this also matters for objects whose hash is derived from their identity.
@@ -152,7 +166,7 @@ class _Memoizer:
             Either the object itself or the placeholder.
         """
         # When the object is not memoized, we return the object itself.
-        return self._handle_already_processed(obj, lambda x: x)
+        return self._handle_already_processed(obj, _identity)
 
     def mark_as_processed(self, obj: Any) -> None:
         """Marks an object as processed.
@@ -162,27 +176,21 @@ class _Memoizer:
         obj
             The object to mark as processed.
         """
-        self._handle_already_processed(obj, lambda x: x)
-        self._return(obj, id, lambda x: x, memoizing=False)
+        self._handle_already_processed(obj, _identity)
+        self._return(obj, id, _identity, memoizing=False)
 
     def _handle_already_processed(
         self,
         obj: Any,
         default_function: Callable[[Any], Any],
     ) -> str | Any:
-        if isinstance(
-            obj,
-            (
-                int,
-                float,
-                str,
-                complex,
-            ),
-        ) and obj not in [None, self.ALREADY_PROCESSED_PLACEHOLDER]:
-            # It makes no sense (and it'd slower) to memoize objects of these primitive
-            # types.  Hence, we simply return the object.
+        if (
+            isinstance(obj, _UNMEMOIZED_TYPES)
+            and obj != self.ALREADY_PROCESSED_PLACEHOLDER
+        ):
             return obj
-        if isinstance(obj, Hashable):
+        # Same test as ``isinstance(obj, Hashable)``, without the ABC machinery.
+        if type(obj).__hash__ is not None:
             try:
                 return self._return(obj, hash, default_function)
             except TypeError:
@@ -199,18 +207,19 @@ class _Memoizer:
         default_func: Callable[[Any], Any],
         memoizing: bool = True,
     ) -> str | Any:
-        # hash() values and id() addresses are both raw ints that share no meaning, so entries are tagged with
-        # their signature kind: in an untagged set, a hash() value that numerically equals a recorded id() address
-        # (or vice versa) collapses a never-processed object to the placeholder.
-        sign_kind = "h" if obj_to_membership_sign is hash else "i"
+        processed = (
+            self._processed_hashes
+            if obj_to_membership_sign is hash
+            else self._processed_ids
+        )
         signature = obj_to_membership_sign(obj)
-        obj_membership_sign = (sign_kind, signature)
-        if obj_membership_sign in self._already_processed:
+        if signature in processed:
             return self.ALREADY_PROCESSED_PLACEHOLDER
         if memoizing:
             if (
                 not config.disable_caching_warning
-                and len(self._already_processed) == self.THRESHOLD_WARNING
+                and len(self._processed_hashes) + len(self._processed_ids)
+                == self.THRESHOLD_WARNING
             ):
                 logger.warning(
                     "It looks like the scene contains a lot of sub-mobjects. Caching "
@@ -223,7 +232,7 @@ class _Memoizer:
                     "to True in your config file.",
                 )
 
-            self._already_processed.add(obj_membership_sign)
+            processed.add(signature)
             self._keep_alive.setdefault(id(obj), obj)
         return default_func(obj)
 
@@ -318,51 +327,50 @@ class _CustomEncoder(json.JSONEncoder):
         iterable
             The iterable to check.
         """
-
-        def _key_to_hash(key: Any) -> int:
-            return zlib.crc32(_get_json(key, self._memoizer).encode())
-
-        def _iter_check_list(lst: Sequence[Any]) -> list[Any]:
-            processed_list = [None] * len(lst)
-            for i, el in enumerate(lst):
-                el = self._memoizer.check_already_processed(el)
-                if isinstance(el, (list, tuple)):
-                    new_value = _iter_check_list(el)
-                elif isinstance(el, dict):
-                    new_value = _iter_check_dict(el)
-                else:
-                    new_value = el
-                processed_list[i] = new_value
-            return processed_list
-
-        def _iter_check_dict(dct: dict[Any, Any]) -> dict[Any, Any]:
-            processed_dict = {}
-            for k, v in dct.items():
-                v = self._memoizer.check_already_processed(v)
-                if k in KEYS_TO_FILTER_OUT and not (
-                    self.include_pixel_array and k == "pixel_array"
-                ):
-                    continue
-                # We check if the k is of the right format (supported by JSON)
-                if not isinstance(k, (str, int, float, bool)) and k is not None:
-                    k_new = _key_to_hash(k)
-                else:
-                    k_new = k
-                if isinstance(v, dict):
-                    new_value = _iter_check_dict(v)
-                elif isinstance(v, (list, tuple)):
-                    new_value = _iter_check_list(v)
-                else:
-                    new_value = v
-                processed_dict[k_new] = new_value
-            return processed_dict
-
         if isinstance(iterable, (list, tuple)):
-            return _iter_check_list(iterable)
+            return self._iter_check_list(iterable)
         elif isinstance(iterable, dict):
-            return _iter_check_dict(iterable)
+            return self._iter_check_dict(iterable)
         else:
             raise TypeError("'iterable' is neither an iterable nor a dictionary.")
+
+    def _key_to_hash(self, key: Any) -> int:
+        return zlib.crc32(_get_json(key, self._memoizer).encode())
+
+    def _iter_check_list(self, lst: Sequence[Any]) -> list[Any]:
+        processed_list = [None] * len(lst)
+        for i, el in enumerate(lst):
+            el = self._memoizer.check_already_processed(el)
+            if isinstance(el, (list, tuple)):
+                new_value = self._iter_check_list(el)
+            elif isinstance(el, dict):
+                new_value = self._iter_check_dict(el)
+            else:
+                new_value = el
+            processed_list[i] = new_value
+        return processed_list
+
+    def _iter_check_dict(self, dct: dict[Any, Any]) -> dict[Any, Any]:
+        processed_dict = {}
+        for k, v in dct.items():
+            v = self._memoizer.check_already_processed(v)
+            if k in KEYS_TO_FILTER_OUT and not (
+                self.include_pixel_array and k == "pixel_array"
+            ):
+                continue
+            # We check if the k is of the right format (supported by JSON)
+            if not isinstance(k, (str, int, float, bool)) and k is not None:
+                k_new = self._key_to_hash(k)
+            else:
+                k_new = k
+            if isinstance(v, dict):
+                new_value = self._iter_check_dict(v)
+            elif isinstance(v, (list, tuple)):
+                new_value = self._iter_check_list(v)
+            else:
+                new_value = v
+            processed_dict[k_new] = new_value
+        return processed_dict
 
     def encode(self, obj: Any) -> str:
         """Overriding of :meth:`JSONEncoder.encode`, to make our own process.

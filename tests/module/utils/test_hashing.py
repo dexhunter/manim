@@ -3,12 +3,13 @@ from __future__ import annotations
 import gc
 import json
 import weakref
+from unittest.mock import Mock
 from zlib import crc32
 
 import numpy as np
 
 import manim.utils.hashing as hashing
-from manim import ImageMobject, Square
+from manim import ImageMobject, Square, tempconfig
 
 ALREADY_PROCESSED_PLACEHOLDER = hashing._Memoizer.ALREADY_PROCESSED_PLACEHOLDER
 
@@ -322,8 +323,8 @@ def test_hash_consistency():
 
 def test_memoizer_does_not_confuse_hash_and_id_signatures():
     """
-    hash() values and id() addresses are recorded in the same set, so a numeric coincidence between the two kinds
-    must not mark a never-processed object as already processed. Whether such a coincidence occurs varies from
+    hash() values and id() addresses are both raw ints, so a numeric coincidence between the two kinds must not
+    mark a never-processed object as already processed. Whether such a coincidence occurs varies from
     process to process (str hashes are randomized), so an untagged set makes play hashes unstable across runs.
     """
     memoizer = hashing._Memoizer()
@@ -432,3 +433,39 @@ def test_sibling_closures_are_not_collapsed_to_placeholder():
         assert entry["nonlocals"] == {"k": k}, (
             f"closure {k} collapsed: {entry['nonlocals']!r}"
         )
+
+
+def test_memoizer_never_tracks_primitives():
+    memoizer = hashing._Memoizer()
+    for primitive in (1, 2.5, "text", 3 + 4j, True, np.float64(1.5), np.str_("x")):
+        assert memoizer.check_already_processed(primitive) is primitive
+        assert memoizer.check_already_processed(primitive) is primitive
+    assert memoizer._keep_alive == {}
+
+
+def test_memoizer_falls_back_to_id_when_hash_raises():
+    memoizer = hashing._Memoizer()
+    # A tuple is hashable by type, but hash() fails on its list element.
+    hashable_type = ([1], 2)
+    assert memoizer.check_already_processed(hashable_type) is hashable_type
+    assert (
+        memoizer.check_already_processed(hashable_type) == ALREADY_PROCESSED_PLACEHOLDER
+    )
+    # Being tracked by identity, an equal but distinct tuple is not confused with it.
+    equal_but_distinct = ([1], 2)
+    assert memoizer.check_already_processed(equal_but_distinct) is equal_but_distinct
+
+
+def test_memoizer_warning_counts_hash_and_id_tracked_objects(monkeypatch):
+    logger = Mock()
+    monkeypatch.setattr(hashing, "logger", logger)
+    monkeypatch.setattr(hashing._Memoizer, "THRESHOLD_WARNING", 3)
+    with tempconfig({"disable_caching_warning": False}):
+        memoizer = hashing._Memoizer()
+        # Two hash-tracked and one id-tracked object: the threshold is reached
+        # only when both kinds are counted together.
+        for tracked in (object(), {}, object()):
+            memoizer.check_already_processed(tracked)
+        assert not logger.warning.called
+        memoizer.check_already_processed({})
+        assert logger.warning.call_count == 2
